@@ -1,0 +1,108 @@
+name: Release build
+# Run by hand from the Actions tab, on main. Builds the package, signs it with TekOne's Azure Artifact Signing
+# certificate (GitHub signs in to Azure by OIDC: no stored password), checks every signature on Windows, then
+# publishes a GitHub release v<version> with the signed zip.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: release
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out common/ (TekOneDev/LodeCommon)
+        # LodeCommon is private: SILOCOMMON_TOKEN is a read-only token for that repo only,
+        # so it is used just for the submodule, not for this repository.
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SILOCOMMON_TOKEN }}
+        run: |
+          git -c url."https://x-access-token:${TOKEN}@github.com/TekOneDev/LodeCommon".insteadOf=https://github.com/TekOneDev/LodeCommon \
+              submodule update --init --depth 1 common
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - id: ver
+        run: echo "version=$(grep -oP '(?<=<Version>)[^<]+' Directory.Build.props)" >> "$GITHUB_OUTPUT"
+      - name: Stop if this version is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v${{ steps.ver.outputs.version }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v${{ steps.ver.outputs.version }} is already released: bump <Version> in Directory.Build.props."; exit 1; fi
+      - name: Get jsign
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/jsign.jar" https://github.com/ebourg/jsign/releases/download/7.6/jsign-7.6.jar
+          echo "6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5  $RUNNER_TEMP/jsign.jar" | sha256sum -c -
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build and sign the package
+        run: |
+          export AZURE_ACCESS_TOKEN=$(az account get-access-token --resource https://codesigning.azure.net --query accessToken -o tsv)
+          echo "::add-mask::$AZURE_ACCESS_TOKEN"
+          ./build.sh dist
+        env:
+          SIGN_REQUIRED: '1'
+          SIGN_PROFILE: ${{ vars.SIGN_PROFILE }}
+          JSIGN_JAR: ${{ runner.temp }}/jsign.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lode-server
+          path: |
+            dist/*.zip
+            dist/*.sha256
+  verify:
+    # Windows itself checks the signatures, the way a customer's PC will.
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lode-server
+          path: dist
+      - name: Check every signature
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist -Filter 'Lode-Server-*-win-x64.zip' | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath pkg
+          $bad = 0; $ours = 0
+          foreach ($f in Get-ChildItem pkg -Recurse -Include *.exe, *.dll, *.ps1, *.psm1) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            if ($s.Status -ne 'Valid') { Write-Host "NOT VALID ($($s.Status)): $($f.Name)"; $bad++; continue }
+            if ($s.SignerCertificate.Subject -match 'TEK ONE SOLUTIONS') { $ours++ }
+            if ($f.Name -match '^(Lode|lode-|install|uninstall)' -and $s.SignerCertificate.Subject -notmatch 'TEK ONE SOLUTIONS') {
+              Write-Host "Not signed by TekOne: $($f.Name) ($($s.SignerCertificate.Subject))"; $bad++ }
+          }
+          Write-Host "$ours files signed by Tek One Solutions."
+          if ($bad -or -not $ours) { exit 1 }
+  release:
+    needs: [package, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lode-server
+          path: dist
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.package.outputs.version }}
+        run: |
+          gh release create "v$VER" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Lode Server $VER" --notes "Signed by Tek One Solutions (Azure Artifact Signing). Built from $GITHUB_SHA."
